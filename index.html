@@ -1,0 +1,372 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>Inventory — Simple Search & Update</title>
+<style>
+  :root {
+    --gap: 10px;
+    --line: #e6e6e6;
+    --radius: 10px;
+    --text: #1f2937;
+    --muted: #6b7280;
+    --accent: #b3d4fc;
+  }
+  * { box-sizing: border-box; -webkit-tap-highlight-color: transparent; }
+  body { margin: 0; font-family: -apple-system, system-ui, Segoe UI, Roboto, Helvetica, Arial; color: var(--text); }
+  header { position: sticky; top: 0; background: #fff; border-bottom: 1px solid var(--line); z-index: 5; }
+  .bar { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; padding: 10px; }
+  h1 { font-size: 18px; margin: 0 8px 0 0; }
+  input[type="text"], input[type="date"], input[type="number"] {
+    border: 1px solid var(--line); border-radius: 8px; padding: 10px; font-size: 16px; min-height: 44px;
+  }
+  button {
+    border: 1px solid var(--line); border-radius: 8px; padding: 10px 12px; background: #f8f8f8; font-size: 15px; min-height: 44px; cursor: pointer;
+  }
+  .wrap { padding: 10px; }
+  .table { width: 100%; border-collapse: collapse; }
+  .table th, .table td { border-top: 1px solid var(--line); padding: 8px; vertical-align: top; }
+  .table th { text-align: left; background: #fafafa; position: sticky; top: 82px; z-index: 2; }
+  .small { color: var(--muted); font-size: 12px; }
+  .row-actions { display: flex; gap: 6px; }
+  .muted { color: var(--muted); }
+  .status { margin-left: auto; font-size: 12px; color: var(--muted); }
+  .pill { display:inline-block; padding: 2px 6px; border-radius: 999px; border: 1px solid var(--line); font-size: 12px; }
+  .expired { background: #ffe4e6; }
+  .soon { background: #fff7ed; }
+  @media (max-width: 800px) {
+    .table th:nth-child(3), .table td:nth-child(3) { display: none; } /* hide description on small screens; still searchable */
+  }
+</style>
+</head>
+<body>
+<header>
+  <div class="bar">
+    <h1>Inventory</h1>
+    <input id="search" type="text" placeholder="Search item, NSN, UOM, description" style="flex:1; min-width:180px">
+    <button id="clearSearch">Clear</button>
+    <input id="file" type="file" accept=".csv,text/csv" style="display:none">
+    <button id="importBtn">Import CSV</button>
+    <button id="exportBtn">Export CSV</button>
+    <button id="clearData">Clear Data</button>
+    <div id="saveStatus" class="status">Not saved yet</div>
+  </div>
+</header>
+
+<div class="wrap">
+  <div class="small muted" style="margin-bottom:8px">
+    Columns: Kit item, NSN, Description, Qty Required, Qty On Hand, UOM, Expiry Date.
+    Editable: Qty On Hand, Expiry Date. Data saves locally on this device.
+  </div>
+  <table class="table" id="grid">
+    <thead>
+      <tr>
+        <th>Kit item</th>
+        <th>NSN</th>
+        <th>Description</th>
+        <th>Qty Required</th>
+        <th>Qty On Hand</th>
+        <th>UOM</th>
+        <th>Expiry Date</th>
+        <th class="small muted">Status</th>
+      </tr>
+    </thead>
+    <tbody id="tbody"></tbody>
+  </table>
+</div>
+
+<script>
+// ES5-only; no external libs
+var STORAGE_KEY = "inv-v1";
+var STATE = { rows: [], meta: { importedAt: null, version: "v1" } };
+var HEADERS = ["Kit item","NSN","Description","Qty Required","Qty On Hand","UOM","Expiry Date"];
+
+function qs(sel, el){ if(!el) el=document; return el.querySelector(sel); }
+function qsa(sel, el){ if(!el) el=document; return Array.prototype.slice.call(el.querySelectorAll(sel)); }
+
+function load(){
+  try {
+    var raw = localStorage.getItem(STORAGE_KEY);
+    if (!raw) return;
+    var s = JSON.parse(raw);
+    if (s && s.rows) STATE = s;
+  } catch(e){}
+}
+function save(){
+  try {
+    localStorage.setItem(STORAGE_KEY, JSON.stringify(STATE));
+    var t = new Date().toLocaleString();
+    qs("#saveStatus").textContent = "Saved " + t;
+  } catch(e){
+    qs("#saveStatus").textContent = "Save failed (" + e + ")";
+  }
+}
+
+function makeId(kitItem, nsn){
+  var a = (kitItem||"").toLowerCase().replace(/\s+/g," ").trim();
+  var b = (nsn||"").toLowerCase().replace(/\s+/g," ").trim();
+  return a + "|" + b;
+}
+
+function parseCSV(text){
+  // robust but small RFC4180-ish CSV parser
+  var rows = [], i = 0, c = "", field = "", row = [], inQuotes = false;
+  function pushField(){ row.push(field); field=""; }
+  function pushRow(){ rows.push(row); row=[]; }
+  for (i=0; i<text.length; i++){
+    c = text[i];
+    if (inQuotes){
+      if (c === '"'){
+        if (text[i+1] === '"'){ field += '"'; i++; } // escaped quote
+        else { inQuotes = false; }
+      } else { field += c; }
+    } else {
+      if (c === '"'){ inQuotes = true; }
+      else if (c === ","){ pushField(); }
+      else if (c === "\n"){ pushField(); pushRow(); }
+      else if (c === "\r"){ /* ignore */ }
+      else { field += c; }
+    }
+  }
+  // last field/row
+  pushField(); pushRow();
+  // drop possible trailing blank row
+  if (rows.length && rows[rows.length-1].join("").trim() === "") rows.pop();
+  return rows;
+}
+
+function toCSV(rows){
+  return rows.map(function(r){
+    return r.map(function(v){
+      if (v == null) v = "";
+      v = String(v);
+      if (/[",\n]/.test(v)) v = '"' + v.replace(/"/g,'""') + '"';
+      return v;
+    }).join(",");
+  }).join("\n");
+}
+
+function normalizeHeader(h){
+  return (h||"").toLowerCase().replace(/\s+/g," ").trim();
+}
+
+function mapColumns(headerRow){
+  // returns a mapping from our canonical HEADERS to source index
+  var idx = {};
+  var h = headerRow.map(normalizeHeader);
+  // synonyms
+  function findOne(names){
+    for (var i=0;i<h.length;i++){
+      for (var j=0;j<names.length;j++){
+        if (h[i] === names[j]) return i;
+      }
+    }
+    return -1;
+  }
+  idx["Kit item"] = findOne(["kit item","kititem","item path","path","kit"]);
+  idx["NSN"] = findOne(["nsn","n.s.n","nato stock number"]);
+  idx["Description"] = findOne(["description","desc","item"]);
+  idx["Qty Required"] = findOne(["qty required","required qty","required","qty","quantity"]);
+  idx["Qty On Hand"] = findOne(["qty on hand","on hand","qty_on_hand","actual qty","actual"]);
+  idx["UOM"] = findOne(["uom","unit","unit of measure","unit of issue"]);
+  idx["Expiry Date"] = findOne(["expiry date","expiry","exp","expires","expiration","expiration date"]);
+  return idx;
+}
+
+function importCSV(text){
+  var rows = parseCSV(text);
+  if (!rows.length) return;
+  var header = rows[0];
+  var m = mapColumns(header);
+  var out = [];
+  for (var r=1; r<rows.length; r++){
+    var src = rows[r];
+    // skip completely blank lines
+    var allBlank = true;
+    for (var k=0;k<src.length;k++){ if ((src[k]||"").trim() !== "") { allBlank=false; break; } }
+    if (allBlank) continue;
+
+    var rec = {
+      "Kit item": m["Kit item"]>=0 ? (src[m["Kit item"]]||"").trim() : "",
+      "NSN": m["NSN"]>=0 ? (src[m["NSN"]]||"").trim() : "",
+      "Description": m["Description"]>=0 ? (src[m["Description"]]||"").trim() : "",
+      "Qty Required": m["Qty Required"]>=0 ? (src[m["Qty Required"]]||"").trim() : "",
+      "Qty On Hand": m["Qty On Hand"]>=0 ? (src[m["Qty On Hand"]]||"").trim() : "",
+      "UOM": m["UOM"]>=0 ? (src[m["UOM"]]||"").trim() : "",
+      "Expiry Date": m["Expiry Date"]>=0 ? (src[m["Expiry Date"]]||"").trim() : ""
+    };
+    // if On Hand missing, leave blank; if Required missing but a 'qty' column exists, it's mapped already.
+    rec.__id = makeId(rec["Kit item"], rec["NSN"]);
+    rec.__updatedAt = new Date().toISOString();
+    out.push(rec);
+  }
+
+  // Merge strategy: keep local On Hand/Expiry when importing a base master (no On Hand/Expiry provided)
+  var existing = {};
+  for (var i=0;i<STATE.rows.length;i++){ existing[STATE.rows[i].__id] = STATE.rows[i]; }
+
+  for (var j=0;j<out.length;j++){
+    var row = out[j];
+    if (existing[row.__id]){
+      var prev = existing[row.__id];
+      // Always refresh non-editable fields from import
+      prev["Kit item"] = row["Kit item"] || prev["Kit item"];
+      prev["NSN"] = row["NSN"] || prev["NSN"];
+      prev["Description"] = row["Description"] || prev["Description"];
+      prev["Qty Required"] = row["Qty Required"] || prev["Qty Required"];
+      prev["UOM"] = row["UOM"] || prev["UOM"];
+      // Editable fields: keep imported if present; otherwise keep local
+      if (row["Qty On Hand"] !== "") prev["Qty On Hand"] = row["Qty On Hand"];
+      if (row["Expiry Date"] !== "") prev["Expiry Date"] = row["Expiry Date"];
+      prev.__updatedAt = new Date().toISOString();
+    } else {
+      existing[row.__id] = row;
+    }
+  }
+
+  // rebuild STATE.rows in Kit item order
+  STATE.rows = [];
+  for (var key in existing){ if (existing.hasOwnProperty(key)) STATE.rows.push(existing[key]); }
+  // sort by Kit item then Description
+  STATE.rows.sort(function(a,b){
+    var ak = (a["Kit item"]||"").toLowerCase(), bk = (b["Kit item"]||"").toLowerCase();
+    if (ak < bk) return -1; if (ak > bk) return 1;
+    var ad = (a["Description"]||"").toLowerCase(), bd = (b["Description"]||"").toLowerCase();
+    if (ad < bd) return -1; if (ad > bd) return 1; return 0;
+  });
+
+  STATE.meta.importedAt = new Date().toISOString();
+  save();
+  render();
+}
+
+function exportCSV(){
+  var rows = [HEADERS.slice(0)];
+  for (var i=0;i<STATE.rows.length;i++){
+    var r = STATE.rows[i];
+    rows.push([
+      r["Kit item"]||"", r["NSN"]||"", r["Description"]||"",
+      r["Qty Required"]||"", r["Qty On Hand"]||"", r["UOM"]||"",
+      r["Expiry Date"]||""
+    ]);
+  }
+  var csv = toCSV(rows);
+  var blob = new Blob([csv], {type:"text/csv;charset=utf-8;"});
+  var url = URL.createObjectURL(blob);
+  var a = document.createElement("a");
+  a.href = url;
+  var name = "inventory_snapshot_" + (new Date().toISOString().slice(0,10)) + ".csv";
+  a.download = name;
+  document.body.appendChild(a); a.click(); document.body.removeChild(a);
+  URL.revokeObjectURL(url);
+}
+
+function fmtDateBadge(val){
+  if (!val) return "";
+  // Expect YYYY-MM-DD or similar; attempt parse
+  var d = new Date(val);
+  if (isNaN(d.getTime())) return "";
+  var now = new Date();
+  var diff = (d - now) / (1000*60*60*24);
+  if (diff < 0) return '<span class="pill expired">Expired</span>';
+  if (diff < 30) return '<span class="pill soon">Soon</span>';
+  return "";
+}
+
+function onEdit(row, field, value){
+  row[field] = value;
+  row.__updatedAt = new Date().toISOString();
+  save();
+  // update status cell
+  renderStatusCell(row.__id);
+}
+
+function renderStatusCell(id){
+  var row = null, i;
+  for (i=0;i<STATE.rows.length;i++){ if (STATE.rows[i].__id === id){ row = STATE.rows[i]; break; } }
+  if (!row) return;
+  var td = qs('td[data-id="'+id+'"]');
+  if (!td) return;
+  td.innerHTML = fmtDateBadge(row["Expiry Date"]);
+}
+
+function render(){
+  var tb = qs("#tbody");
+  tb.innerHTML = "";
+  var term = (qs("#search").value || "").toLowerCase();
+  for (var i=0;i<STATE.rows.length;i++){
+    var r = STATE.rows[i];
+    var text = (r["Kit item"]+" "+r["NSN"]+" "+r["Description"]+" "+r["UOM"]).toLowerCase();
+    if (term && text.indexOf(term) === -1) continue;
+
+    var tr = document.createElement("tr");
+
+    function td(text){ var td=document.createElement("td"); td.textContent=text||""; return td; }
+
+    tr.appendChild( td(r["Kit item"]) );
+    tr.appendChild( td(r["NSN"]) );
+    tr.appendChild( td(r["Description"]) );
+    tr.appendChild( td(r["Qty Required"]) );
+
+    var tdOH = document.createElement("td");
+    var inpOH = document.createElement("input");
+    inpOH.type = "number"; inpOH.step = "1"; inpOH.min = "0";
+    inpOH.value = r["Qty On Hand"] || "";
+    inpOH.style.width = "100%";
+    inpOH.addEventListener("input", (function(row){ return function(e){ onEdit(row, "Qty On Hand", e.target.value); }; })(r), false);
+    tdOH.appendChild(inpOH);
+    tr.appendChild(tdOH);
+
+    tr.appendChild( td(r["UOM"]) );
+
+    var tdExp = document.createElement("td");
+    var inpExp = document.createElement("input");
+    inpExp.type = "date"; // iOS supports; if not, falls back to text entry
+    inpExp.value = r["Expiry Date"] || "";
+    inpExp.style.width = "100%";
+    inpExp.addEventListener("input", (function(row){ return function(e){ onEdit(row, "Expiry Date", e.target.value); }; })(r), false);
+    tdExp.appendChild(inpExp);
+    tr.appendChild(tdExp);
+
+    var tdStatus = document.createElement("td");
+    tdStatus.setAttribute("data-id", r.__id);
+    tdStatus.innerHTML = fmtDateBadge(r["Expiry Date"]);
+    tr.appendChild(tdStatus);
+
+    tb.appendChild(tr);
+  }
+}
+
+function clearAll(){
+  if (!confirm("Clear all saved data for this tool on this device?")) return;
+  localStorage.removeItem(STORAGE_KEY);
+  STATE = { rows: [], meta: { importedAt: null, version: "v1" } };
+  qs("#saveStatus").textContent = "Cleared";
+  render();
+}
+
+function init(){
+  load();
+  render();
+
+  qs("#search").addEventListener("input", render, false);
+  qs("#clearSearch").onclick = function(){ qs("#search").value=""; render(); };
+  qs("#exportBtn").onclick = exportCSV;
+  qs("#clearData").onclick = clearAll;
+
+  var picker = qs("#file");
+  qs("#importBtn").onclick = function(){ picker.click(); };
+  picker.addEventListener("change", function(e){
+    var file = picker.files && picker.files[0];
+    if (!file) return;
+    var reader = new FileReader();
+    reader.onload = function(ev){ importCSV(ev.target.result); picker.value=""; };
+    reader.readAsText(file);
+  }, false);
+}
+
+document.addEventListener("DOMContentLoaded", init, false);
+</script>
+</body>
+</html>
